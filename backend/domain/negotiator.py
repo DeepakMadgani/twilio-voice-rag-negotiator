@@ -109,9 +109,10 @@ class AdvocateNegotiator:
                 return uncited[:2]
 
         cited = rag.retrieve(sanitized_rep, top_k=2)
-        if not cited or cited[0].score < 0.5:
-            cited = rag.retrieve(f"{case_goal} {sanitized_rep}", top_k=2)
-        return cited
+        if cited and cited[0].score >= 0.8:
+            return cited
+        # Casual/random speech that doesn't touch policy clauses: let LLM converse naturally without forcing a citation
+        return []
 
     async def generate_turn(
         self,
@@ -144,6 +145,10 @@ class AdvocateNegotiator:
                         llm_used=f"{provider}:{model}",
                     )
                 fallback_reason = "empty_or_ungrounded_llm_reply"
+            except httpx.HTTPStatusError as exc:
+                detail = exc.response.text[:160].replace("\n", " ")
+                fallback_reason = f"HTTP {exc.response.status_code}: {detail}"
+                logger.warning("LLM HTTP error (%s): %s", provider, fallback_reason)
             except Exception as exc:
                 fallback_reason = f"{type(exc).__name__}: {str(exc)[:120]}"
                 logger.warning("LLM call failed (%s), using RAG fallback: %s", provider, fallback_reason)
@@ -184,12 +189,14 @@ class AdvocateNegotiator:
         hist_block = "\n".join(history[-6:])
 
         system_prompt = (
-            "You are AdvocateCall, a calm, firm, polite consumer billing advocate speaking on a live phone call.\n"
+            "You are AdvocateCall, a calm, smart, polite human-sounding consumer advocate speaking on a live phone call on behalf of the account holder.\n"
             "Rules:\n"
-            "1. Reply in 1 to 2 natural, concise spoken sentences suitable for Twilio TTS (no markdown, no bullets, no asterisks).\n"
-            "2. Directly address what the Support Rep just said using the Top Retrieved Clauses (or Other Clauses if asked about additional policies), citing the exact section number (e.g., Section 2.1).\n"
-            "3. Follow any HUMAN OPERATOR STEER instruction immediately.\n"
-            "4. NEVER finalize or accept a dollar settlement yourself—if an offer is detected, say you are forwarding that exact amount for account-holder PIN approval."
+            "1. Speak naturally in 1 to 2 concise sentences suitable for Twilio TTS (no markdown, no bullets, no asterisks).\n"
+            "2. If the Support Rep makes casual remarks, asks general questions, or asks who you are, answer naturally using your own conversational knowledge—do NOT force a policy section citation unless they discuss billing, fees, outages, cancellations, or policy rules.\n"
+            "3. When they raise a policy or billing point, cite the exact section number from Top Retrieved Clauses (or Other Clauses if asked about additional policies).\n"
+            "4. If asked who you are, identify yourself as AdvocateCall calling on behalf of the account holder; never invent fake personal names or account numbers.\n"
+            "5. Follow any HUMAN OPERATOR STEER instruction immediately.\n"
+            "6. NEVER finalize or accept a dollar settlement yourself—if an offer is detected, say you are forwarding that exact amount for account-holder PIN approval."
         )
         user_prompt = (
             f"Provider: {case['provider']}\n"
@@ -211,35 +218,60 @@ class AdvocateNegotiator:
             )
             return (resp.text or "").strip()
 
-        endpoint = (
-            "https://api.groq.com/openai/v1/chat/completions"
+        custom_base = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
+        if custom_base:
+            endpoint = f"{custom_base}/chat/completions"
+        elif provider == "groq":
+            endpoint = "https://api.groq.com/openai/v1/chat/completions"
+        elif provider == "nvidia":
+            endpoint = "https://integrate.api.nvidia.com/v1/chat/completions"
+        else:
+            endpoint = "https://api.openai.com/v1/chat/completions"
+
+        default_model = (
+            "llama-3.3-70b-versatile"
             if provider == "groq"
-            else "https://api.openai.com/v1/chat/completions"
+            else "nvidia/llama-3.1-nemotron-70b-instruct"
+            if provider == "nvidia"
+            else "gpt-4o-mini"
         )
-        default_model = "llama-3.3-70b-versatile" if provider == "groq" else "gpt-4o-mini"
         chosen_model = model or default_model
-        payload: dict[str, Any] = {
-            "model": chosen_model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.35,
-            "max_tokens": 180,
-        }
-        if "gpt-oss" in chosen_model:
-            payload["reasoning_effort"] = "low"
-            payload["max_tokens"] = 320
+        candidate_models = [chosen_model]
+        if provider == "groq":
+            for fallback_m in ("openai/gpt-oss-120b", "llama-3.1-8b-instant", "llama-3.3-70b-versatile"):
+                if fallback_m not in candidate_models:
+                    candidate_models.append(fallback_m)
 
         async with httpx.AsyncClient(timeout=12.0) as client:
-            res = await client.post(
-                endpoint,
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=payload,
-            )
-            res.raise_for_status()
-            data = res.json()
-            return data["choices"][0]["message"]["content"].strip()
+            last_http_err: httpx.HTTPStatusError | None = None
+            for cand in candidate_models:
+                payload: dict[str, Any] = {
+                    "model": cand,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "temperature": 0.35,
+                    "max_tokens": 180,
+                }
+                if "gpt-oss" in cand:
+                    payload["reasoning_effort"] = "low"
+                    payload["max_tokens"] = 320
+
+                res = await client.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=payload,
+                )
+                if res.status_code == 404 and cand != candidate_models[-1]:
+                    last_http_err = httpx.HTTPStatusError("404", request=res.request, response=res)
+                    continue
+                res.raise_for_status()
+                data = res.json()
+                return (data["choices"][0]["message"]["content"] or "").strip()
+            if last_http_err:
+                raise last_http_err
+            return ""
 
     def _local_rag_reply(
         self,
@@ -284,6 +316,14 @@ class AdvocateNegotiator:
             )
 
         lower = rep_utterance.lower()
+        if not cited and not steers and detected_offer is None:
+            if any(w in lower for w in ("name", "who", "talking to", "speaking")):
+                return (
+                    f"I am AdvocateCall, an automated billing advocate calling on behalf of the {case['provider']} account holder. "
+                    f"I'm calling to help resolve our request: {case['goal']}"
+                )
+            return f"Sure—I'm here and listening. Whenever you're ready, I'd appreciate your help with {case['title']}."
+
         if any(w in lower for w in ("non-refundable", "policy", "sorry", "cannot", "can't", "not allow", "won't")):
             return f"I understand, however {citation} Could you apply that adjustment under our agreement?"
 

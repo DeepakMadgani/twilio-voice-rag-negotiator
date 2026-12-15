@@ -86,6 +86,38 @@ async def test_other_policy_request_surfaces_uncited_clause(monkeypatch: pytest.
     assert res.cited_clauses[0].section in {"§6.4", "§8.1"}
 
 
+@pytest.mark.asyncio
+async def test_casual_speech_does_not_force_rag_citation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from domain.negotiator import AdvocateNegotiator
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    clauses = parse_clauses(PRESET_SCENARIOS[0]["policy_text"])
+    case = {
+        "title": PRESET_SCENARIOS[0]["title"],
+        "provider": PRESET_SCENARIOS[0]["provider"],
+        "goal": PRESET_SCENARIOS[0]["goal"],
+        "target_amount": PRESET_SCENARIOS[0]["target_amount"],
+        "clauses": clauses,
+    }
+    neg = AdvocateNegotiator()
+    res = await neg.generate_turn(
+        case,
+        "Can you say the person name to whom I am talking to?",
+        history=[],
+        steers=[],
+    )
+    assert res.cited_clauses == []
+    assert "AdvocateCall" in res.reply_text
+
+
+def test_all_three_preset_cases_seeded_on_startup(isolated_db: Path) -> None:
+    with TestClient(app) as client:
+        res = client.get("/api/cases")
+        assert res.status_code == 200
+        ids = {c["case_id"] for c in res.json()}
+        assert {"CASE-001", "CASE-002", "CASE-003"}.issubset(ids)
+
+
 def test_twiml_contains_conversation_relay() -> None:
     xml = build_conversation_relay_twiml("wss://example.ngrok.app/ws/relay/CASE-1", "Hello there")
     assert "<ConversationRelay" in xml

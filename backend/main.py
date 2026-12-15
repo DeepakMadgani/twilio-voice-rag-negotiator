@@ -65,23 +65,23 @@ negotiator = AdvocateNegotiator()
 async def lifespan(_app: FastAPI):
     db.init_db()
     if not db.list_cases():
-        first = PRESET_SCENARIOS[0]
-        clauses = parse_clauses(first["policy_text"])
-        db.create_case(
-            {
-                "case_id": "CASE-001",
-                "title": first["title"],
-                "provider": first["provider"],
-                "category": first["category"],
-                "goal": first["goal"],
-                "target_amount": first["target_amount"],
-                "caller_phone": "",
-                "policy_title": first["policy_title"],
-                "status": "ready",
-                "created_at": _now_iso(),
-            },
-            clauses,
-        )
+        for idx, preset in enumerate(PRESET_SCENARIOS, start=1):
+            clauses = parse_clauses(preset["policy_text"])
+            db.create_case(
+                {
+                    "case_id": f"CASE-{idx:03d}",
+                    "title": preset["title"],
+                    "provider": preset["provider"],
+                    "category": preset["category"],
+                    "goal": preset["goal"],
+                    "target_amount": preset["target_amount"],
+                    "caller_phone": "",
+                    "policy_title": preset["policy_title"],
+                    "status": "ready",
+                    "created_at": _now_iso(),
+                },
+                clauses,
+            )
     yield
 
 
@@ -137,6 +137,30 @@ def health() -> dict[str, Any]:
         "llm_model": os.getenv("LLM_MODEL", "gemini-2.5-flash"),
         "llm_key_configured": bool(os.getenv("LLM_API_KEY", "").strip()),
         "public_base_url": public_base,
+    }
+
+
+@app.get("/api/llm/test")
+async def test_llm_connection() -> dict[str, Any]:
+    """Quick 1-turn probe to verify configured LLM provider/model/key."""
+    cases = db.list_cases()
+    sample_case = db.get_case(cases[0]["case_id"]) if cases else {
+        "title": "Test Dispute",
+        "provider": "Apex Fiber",
+        "goal": "Waive $45 late fee",
+        "target_amount": 45.0,
+        "clauses": [],
+    }
+    res = await negotiator.generate_turn(
+        sample_case,  # type: ignore[arg-type]
+        "Sorry, the 45 dollar late fee is non-refundable.",
+        history=[],
+        steers=[],
+    )
+    return {
+        "llm_used": res.llm_used,
+        "fallback_reason": res.fallback_reason,
+        "reply_text": res.reply_text,
     }
 
 
