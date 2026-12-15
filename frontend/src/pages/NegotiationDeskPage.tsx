@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Mic, MicOff, PhoneCall, PhoneOff, Send, ShieldAlert, ShieldCheck, Volume2, VolumeX, Zap } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Mic, MicOff, PhoneCall, PhoneOff, RefreshCw, Send, ShieldAlert, ShieldCheck, Volume2, VolumeX, Zap } from "lucide-react";
 import { api, wsUrl } from "../api";
 import type { DisputeCase, PresetScenario, TranscriptEvent } from "../types";
 import { useTwilioVoice } from "../voice_sdk/useTwilioVoice";
@@ -19,6 +19,7 @@ export function NegotiationDeskPage({ caseId, presets }: Props) {
   const [outboundPhone, setOutboundPhone] = useState("");
   const [guardMsg, setGuardMsg] = useState("");
   const [listeningMic, setListeningMic] = useState(false);
+  const [uiWsLive, setUiWsLive] = useState(false);
 
   const voice = useTwilioVoice();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -28,42 +29,107 @@ export function NegotiationDeskPage({ caseId, presets }: Props) {
     return presets.find((p) => p.provider === detail.provider) ?? presets[0];
   }, [detail, presets]);
 
-  useEffect(() => {
+  const reloadCase = useCallback(async () => {
     if (!caseId) return;
-    api.getCase(caseId).then(setDetail);
+    const latest = await api.getCase(caseId);
+    setDetail(latest);
+    const allCited = Array.from(
+      new Set((latest.events || []).flatMap((ev) => ev.cited_sections || []))
+    );
+    if (allCited.length > 0) {
+      setCitedSections(allCited.slice(-2));
+    }
   }, [caseId]);
 
   useEffect(() => {
+    reloadCase();
+  }, [reloadCase]);
+
+  useEffect(() => {
     if (!caseId) return;
-    const sock = new WebSocket(wsUrl(`/ws/ui/${caseId}`));
-    sock.onmessage = (ev) => {
-      const msg = JSON.parse(ev.data) as {
-        type: string;
-        event?: TranscriptEvent;
-        sections?: string[];
-        status?: string;
-        settlement_status?: "none" | "pending" | "approved" | "rejected";
-        proposed_amount?: number;
-        proposed_summary?: string;
+    let closedByEffect = false;
+    let sock: WebSocket | null = null;
+    let reconnectTimer: number | undefined;
+    let pingTimer: number | undefined;
+
+    const connectUiWs = () => {
+      if (closedByEffect) return;
+      sock = new WebSocket(wsUrl(`/ws/ui/${caseId}`));
+      sock.onopen = () => {
+        setUiWsLive(true);
+        reloadCase();
+        pingTimer = window.setInterval(() => {
+          if (sock && sock.readyState === WebSocket.OPEN) {
+            sock.send("ping");
+          }
+        }, 20000);
       };
-      setDetail((prev) => {
-        if (!prev) return prev;
-        const nextEvents = msg.event ? [...(prev.events || []), msg.event] : prev.events || [];
-        return {
-          ...prev,
-          status: msg.status ?? prev.status,
-          settlement_status: msg.settlement_status ?? prev.settlement_status,
-          proposed_amount: msg.proposed_amount ?? prev.proposed_amount,
-          proposed_summary: msg.proposed_summary ?? prev.proposed_summary,
-          events: nextEvents,
+      sock.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data) as {
+          type: string;
+          event?: TranscriptEvent;
+          sections?: string[];
+          status?: string;
+          settlement_status?: "none" | "pending" | "approved" | "rejected";
+          proposed_amount?: number;
+          proposed_summary?: string;
         };
-      });
-      if (msg.type === "rag_citation" && msg.sections) {
-        setCitedSections(msg.sections);
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const existing = prev.events || [];
+          const alreadyExists = msg.event && existing.some((e) => e.id === msg.event!.id);
+          const nextEvents =
+            msg.event && !alreadyExists ? [...existing, msg.event] : existing;
+          return {
+            ...prev,
+            status: msg.status ?? prev.status,
+            settlement_status: msg.settlement_status ?? prev.settlement_status,
+            proposed_amount: msg.proposed_amount ?? prev.proposed_amount,
+            proposed_summary: msg.proposed_summary ?? prev.proposed_summary,
+            events: nextEvents,
+          };
+        });
+        if (msg.type === "rag_citation" && msg.sections) {
+          setCitedSections(msg.sections);
+        }
+      };
+      sock.onclose = () => {
+        setUiWsLive(false);
+        if (pingTimer) window.clearInterval(pingTimer);
+        if (!closedByEffect) {
+          reconnectTimer = window.setTimeout(connectUiWs, 1500);
+        }
+      };
+    };
+
+    connectUiWs();
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === "visible") {
+        reloadCase();
       }
     };
-    return () => sock.close();
-  }, [caseId]);
+    window.addEventListener("focus", onFocusOrVisible);
+    document.addEventListener("visibilitychange", onFocusOrVisible);
+
+    return () => {
+      closedByEffect = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (pingTimer) window.clearInterval(pingTimer);
+      window.removeEventListener("focus", onFocusOrVisible);
+      document.removeEventListener("visibilitychange", onFocusOrVisible);
+      sock?.close();
+    };
+  }, [caseId, reloadCase]);
+
+  // Fallback polling while a live call is connected (keeps mobile browsers in sync)
+  useEffect(() => {
+    if (!voice.isConnected && detail?.status !== "in_call") return;
+    const id = window.setInterval(() => {
+      reloadCase();
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, [voice.isConnected, detail?.status, reloadCase]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -225,17 +291,23 @@ export function NegotiationDeskPage({ caseId, presets }: Props) {
             <div>
               <div className="card-title">Live call transcript & agent timeline</div>
               <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                Spoken-prefix barge-in truncation and PII masking active.
+                Spoken-prefix barge-in truncation and PII masking active ·{" "}
+                <span className="mono">{uiWsLive ? "UI sync live" : "reconnecting..."}</span>
               </div>
             </div>
-            <button
-              className="btn btn-sm"
-              onClick={() => voice.setSpeakOutLoud(!voice.speakOutLoud)}
-              title="Toggle browser voice playback"
-            >
-              {voice.speakOutLoud ? <Volume2 size={14} /> : <VolumeX size={14} />}
-              {voice.speakOutLoud ? "Audio on" : "Muted"}
-            </button>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button className="btn btn-sm" onClick={reloadCase} title="Refresh transcript from server">
+                <RefreshCw size={13} /> Refresh
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => voice.setSpeakOutLoud(!voice.speakOutLoud)}
+                title="Toggle browser voice playback"
+              >
+                {voice.speakOutLoud ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                {voice.speakOutLoud ? "Audio on" : "Muted"}
+              </button>
+            </div>
           </div>
 
           <div className="transcript-box" ref={scrollRef}>

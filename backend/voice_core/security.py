@@ -23,11 +23,21 @@ async def verify_twilio_signature(request: Request) -> None:
     form = await request.form()
     params = {k: str(v) for k, v in form.items()}
 
-    # Behind TLS-terminating proxies (Render/Railway/ngrok), internal request.url may show http://
+    # Behind TLS-terminating proxies (Render/Railway/ngrok), internal request.url may show http:// or internal port
     url = str(request.url)
     forwarded_proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
     if forwarded_proto == "https" and url.startswith("http://"):
         url = "https://" + url[len("http://"):]
 
-    if not validator.validate(url, params, signature):
-        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+    if validator.validate(url, params, signature):
+        return
+
+    public_base = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if public_base.startswith("https://"):
+        canonical = f"{public_base}{request.url.path}"
+        if request.url.query:
+            canonical = f"{canonical}?{request.url.query}"
+        if validator.validate(canonical, params, signature):
+            return
+
+    raise HTTPException(status_code=403, detail="Invalid Twilio signature")
