@@ -6,7 +6,7 @@ import pytest
 from twilio.request_validator import RequestValidator
 
 from domain import db
-from domain.negotiator import detect_settlement_offer, redact_pii
+from domain.negotiator import detect_settlement_offer, redact_pii, verify_rag_grounding
 from domain.presets import PRESET_SCENARIOS
 from domain.rag_policy import PolicyRAG, parse_clauses
 from main import app
@@ -35,9 +35,17 @@ def test_barge_in_truncates_to_spoken_prefix() -> None:
 def test_rag_retrieves_exact_outage_section() -> None:
     clauses = parse_clauses(PRESET_SCENARIOS[0]["policy_text"])
     rag = PolicyRAG(clauses)
-    hits = rag.retrieve("our policy does not cover broadband outage credits", top_k=2)
-    assert hits
-    assert hits[0].section == "§4.2"
+
+    assert rag.retrieve("our policy does not cover broadband outage credits", top_k=2)[0].section == "§4.2"
+    assert rag.retrieve("the 45 dollar late fee is non-refundable", top_k=2)[0].section == "§2.1"
+    assert rag.retrieve("we need supervisor approval for retention goodwill", top_k=2)[0].section == "§6.4"
+    assert rag.retrieve("what about cancellation penalty on billing errors", top_k=2)[0].section == "§8.1"
+
+
+def test_rag_grounding_verifier_rejects_hallucinated_section() -> None:
+    clauses = parse_clauses(PRESET_SCENARIOS[0]["policy_text"])
+    assert verify_rag_grounding("Under Section 2.1, late fees can be waived.", clauses) is True
+    assert verify_rag_grounding("Under Section 9.9, you owe me money.", clauses) is False
 
 
 def test_pii_redaction_masks_card_and_otp() -> None:

@@ -12,6 +12,16 @@ from domain.rag_policy import PolicyClause, PolicyRAG
 CARD_OR_ACCT_RE = re.compile(r"\b(?:\d[ -]*?){10,16}\b")
 OTP_PIN_RE = re.compile(r"\b(otp|pin|cvv|code)\s*(?:is|:)?\s*(\d{3,6})\b", re.IGNORECASE)
 OFFER_AMOUNT_RE = re.compile(r"\$\s*(\d+(?:\.\d{1,2})?)")
+SECTION_CITE_RE = re.compile(r"(?:§\s*|Section\s+)(\d+(?:\.\d+)*)", re.IGNORECASE)
+
+
+def verify_rag_grounding(reply_text: str, clauses: list[dict[str, str]]) -> bool:
+    """Ensure any section number spoken by the LLM actually exists in the case's policy clauses."""
+    valid_nums = {c["section"].lstrip("§").strip() for c in clauses}
+    if not valid_nums:
+        return True
+    cited_nums = SECTION_CITE_RE.findall(reply_text)
+    return all(num in valid_nums for num in cited_nums)
 
 
 def redact_pii(text: str) -> tuple[str, bool]:
@@ -72,14 +82,18 @@ class AdvocateNegotiator:
         steers: list[str],
     ) -> TurnResult:
         sanitized_rep, pii_redacted = redact_pii(rep_utterance)
-        rag = PolicyRAG(case.get("clauses", []))
-        cited = rag.retrieve(f"{case['goal']} {sanitized_rep}", top_k=2)
+        all_clauses = case.get("clauses", [])
+        rag = PolicyRAG(all_clauses)
+        # Retrieve primarily from what the rep just said; fall back to goal only for generic prompts
+        cited = rag.retrieve(sanitized_rep, top_k=2)
+        if not cited or cited[0].score < 0.5:
+            cited = rag.retrieve(f"{case['goal']} {sanitized_rep}", top_k=2)
         detected_offer = detect_settlement_offer(sanitized_rep)
 
         if self.provider != "mock" and self.api_key:
             try:
                 reply = await self._call_llm(case, sanitized_rep, history, steers, cited, detected_offer)
-                if reply:
+                if reply and verify_rag_grounding(reply, all_clauses):
                     return TurnResult(
                         reply_text=reply,
                         cited_clauses=cited,
