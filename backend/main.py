@@ -134,6 +134,8 @@ def health() -> dict[str, Any]:
         "twilio_configured": twilio_svc.is_configured,
         "public_tunnel_ready": tunnel_ready,
         "llm_provider": os.getenv("LLM_PROVIDER", "mock"),
+        "llm_model": os.getenv("LLM_MODEL", "gemini-2.5-flash"),
+        "llm_key_configured": bool(os.getenv("LLM_API_KEY", "").strip()),
         "public_base_url": public_base,
     }
 
@@ -463,6 +465,16 @@ async def conversation_relay_ws(websocket: WebSocket, case_id: str) -> None:
                 steers = db.pop_all_steers(case_id)
                 result = await negotiator.generate_turn(case, sanitized_rep, tracker.history_prefixes, steers)
                 tracker.start_utterance(result.reply_text)
+
+                if result.fallback_reason:
+                    fb_ev = db.append_event(
+                        case_id,
+                        "system",
+                        "llm_fallback",
+                        f"LLM fallback to local RAG ({result.fallback_reason})",
+                        _now_iso(),
+                    )
+                    await hub.broadcast(case_id, {"type": "event", "event": fb_ev})
 
                 cited_secs = [c.section for c in result.cited_clauses]
                 if cited_secs:

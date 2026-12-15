@@ -58,7 +58,32 @@ def test_pii_redaction_masks_card_and_otp() -> None:
 
 def test_settlement_offer_detection() -> None:
     assert detect_settlement_offer("I can offer a $25 courtesy credit instead.") == 25.0
+    assert detect_settlement_offer("What if I offer a onetime 25 dollars contest fee credit instead?") == 25.0
     assert detect_settlement_offer("Sorry, we cannot do anything.") is None
+
+
+@pytest.mark.asyncio
+async def test_other_policy_request_surfaces_uncited_clause(monkeypatch: pytest.MonkeyPatch) -> None:
+    from domain.negotiator import AdvocateNegotiator
+
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    clauses = parse_clauses(PRESET_SCENARIOS[0]["policy_text"])
+    case = {
+        "title": PRESET_SCENARIOS[0]["title"],
+        "provider": PRESET_SCENARIOS[0]["provider"],
+        "goal": PRESET_SCENARIOS[0]["goal"],
+        "target_amount": PRESET_SCENARIOS[0]["target_amount"],
+        "clauses": clauses,
+    }
+    neg = AdvocateNegotiator()
+    res = await neg.generate_turn(
+        case,
+        "I am asking, can you say any other policy that we have?",
+        history=["Under §2.1 ...", "Under §4.2 ..."],
+        steers=[],
+    )
+    assert res.cited_clauses
+    assert res.cited_clauses[0].section in {"§6.4", "§8.1"}
 
 
 def test_twiml_contains_conversation_relay() -> None:

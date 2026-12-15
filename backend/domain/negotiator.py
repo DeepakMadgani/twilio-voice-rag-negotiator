@@ -1,17 +1,22 @@
 """Negotiation engine with PII redaction, RAG policy citation, steer injection, and settlement detection."""
 
+from dataclasses import dataclass
+import logging
 import os
 import re
-from dataclasses import dataclass
 from typing import Any
-import httpx
 from google import genai
+import httpx
 from domain.rag_policy import PolicyClause, PolicyRAG
 
+logger = logging.getLogger(__name__)
 
 CARD_OR_ACCT_RE = re.compile(r"\b(?:\d[ -]*?){10,16}\b")
 OTP_PIN_RE = re.compile(r"\b(otp|pin|cvv|code)\s*(?:is|:)?\s*(\d{3,6})\b", re.IGNORECASE)
-OFFER_AMOUNT_RE = re.compile(r"\$\s*(\d+(?:\.\d{1,2})?)")
+OFFER_AMOUNT_RE = re.compile(
+    r"(?:\$\s*(\d+(?:\.\d{1,2})?)|\b(\d+(?:\.\d{1,2})?)\s*(?:dollars?|usd|bucks)\b)",
+    re.IGNORECASE,
+)
 SECTION_CITE_RE = re.compile(r"(?:§\s*|Section\s+)(\d+(?:\.\d+)*)", re.IGNORECASE)
 
 
@@ -50,11 +55,13 @@ def redact_pii(text: str) -> tuple[str, bool]:
 def detect_settlement_offer(rep_text: str) -> float | None:
     """Detect if the support representative proposed a concrete dollar credit/refund/waiver."""
     lower = rep_text.lower()
-    offer_keywords = ("offer", "approve", "credit", "refund", "waive", "reimburse", "instead")
+    offer_keywords = ("offer", "approve", "credit", "refund", "waive", "reimburse", "instead", "adjust")
     if any(kw in lower for kw in offer_keywords):
         match = OFFER_AMOUNT_RE.search(rep_text)
         if match:
-            return float(match.group(1))
+            raw_num = match.group(1) or match.group(2)
+            if raw_num:
+                return float(raw_num)
     return None
 
 
@@ -64,15 +71,47 @@ class TurnResult:
     cited_clauses: list[PolicyClause]
     detected_offer: float | None
     pii_redacted: bool
+    llm_used: str = "local_rag"
+    fallback_reason: str = ""
 
 
 class AdvocateNegotiator:
     """Generates voice-ready advocate replies grounded in RAG policy clauses and human steer."""
 
-    def __init__(self) -> None:
-        self.provider = os.getenv("LLM_PROVIDER", "mock").strip().lower()
-        self.model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
-        self.api_key = os.getenv("LLM_API_KEY", "").strip()
+    def _select_clauses(
+        self,
+        all_clauses: list[dict[str, str]],
+        case_goal: str,
+        sanitized_rep: str,
+        history: list[str],
+    ) -> list[PolicyClause]:
+        rag = PolicyRAG(all_clauses)
+        lower_rep = sanitized_rep.lower()
+        joined_history = " ".join(history)
+
+        asks_other = any(
+            phrase in lower_rep
+            for phrase in ("other policy", "other policies", "another policy", "any other", "what else", "all policies")
+        )
+        if asks_other and all_clauses:
+            uncited = [
+                PolicyClause(
+                    clause_id=c["clause_id"],
+                    section=c["section"],
+                    title=c["title"],
+                    text=c["text"],
+                    score=1.0,
+                )
+                for c in all_clauses
+                if c["section"] not in joined_history
+            ]
+            if uncited:
+                return uncited[:2]
+
+        cited = rag.retrieve(sanitized_rep, top_k=2)
+        if not cited or cited[0].score < 0.5:
+            cited = rag.retrieve(f"{case_goal} {sanitized_rep}", top_k=2)
+        return cited
 
     async def generate_turn(
         self,
@@ -81,91 +120,111 @@ class AdvocateNegotiator:
         history: list[str],
         steers: list[str],
     ) -> TurnResult:
+        provider = os.getenv("LLM_PROVIDER", "mock").strip().lower()
+        model = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+        api_key = os.getenv("LLM_API_KEY", "").strip()
+
         sanitized_rep, pii_redacted = redact_pii(rep_utterance)
         all_clauses = case.get("clauses", [])
-        rag = PolicyRAG(all_clauses)
-        # Retrieve primarily from what the rep just said; fall back to goal only for generic prompts
-        cited = rag.retrieve(sanitized_rep, top_k=2)
-        if not cited or cited[0].score < 0.5:
-            cited = rag.retrieve(f"{case['goal']} {sanitized_rep}", top_k=2)
+        cited = self._select_clauses(all_clauses, case["goal"], sanitized_rep, history)
         detected_offer = detect_settlement_offer(sanitized_rep)
+        fallback_reason = ""
 
-        if self.provider != "mock" and self.api_key:
+        if provider != "mock" and api_key:
             try:
-                reply = await self._call_llm(case, sanitized_rep, history, steers, cited, detected_offer)
+                reply = await self._call_llm(
+                    provider, model, api_key, case, sanitized_rep, history, steers, cited, all_clauses, detected_offer
+                )
                 if reply and verify_rag_grounding(reply, all_clauses):
                     return TurnResult(
                         reply_text=reply,
                         cited_clauses=cited,
                         detected_offer=detected_offer,
                         pii_redacted=pii_redacted,
+                        llm_used=f"{provider}:{model}",
                     )
-            except Exception:
-                # Fall back cleanly so a live demo call never stalls on external provider error
-                pass
+                fallback_reason = "empty_or_ungrounded_llm_reply"
+            except Exception as exc:
+                fallback_reason = f"{type(exc).__name__}: {str(exc)[:120]}"
+                logger.warning("LLM call failed (%s), using RAG fallback: %s", provider, fallback_reason)
+        elif provider != "mock" and not api_key:
+            fallback_reason = "missing_LLM_API_KEY"
 
-        reply = self._local_rag_reply(case, sanitized_rep, history, steers, cited, detected_offer)
+        reply = self._local_rag_reply(case, sanitized_rep, history, steers, cited, all_clauses, detected_offer)
         return TurnResult(
             reply_text=reply,
             cited_clauses=cited,
             detected_offer=detected_offer,
             pii_redacted=pii_redacted,
+            llm_used="local_rag",
+            fallback_reason=fallback_reason,
         )
 
     async def _call_llm(
         self,
+        provider: str,
+        model: str,
+        api_key: str,
         case: dict[str, Any],
         rep_utterance: str,
         history: list[str],
         steers: list[str],
         cited: list[PolicyClause],
+        all_clauses: list[dict[str, str]],
         detected_offer: float | None,
     ) -> str:
-        clause_block = "\n".join(f"- {c.section} ({c.title}): {c.text}" for c in cited) or "No specific clause retrieved."
+        cited_block = "\n".join(f"- {c.section} ({c.title}): {c.text}" for c in cited) or "No specific clause retrieved."
+        cited_ids = {c.section for c in cited}
+        other_block = "\n".join(
+            f"- {c['section']} ({c['title']}): {c['text']}"
+            for c in all_clauses
+            if c["section"] not in cited_ids
+        ) or "None"
         steer_block = "\n".join(f"- HUMAN OPERATOR STEER: {s}" for s in steers) if steers else "None"
         hist_block = "\n".join(history[-6:])
 
         system_prompt = (
             "You are AdvocateCall, a calm, firm, polite consumer billing advocate speaking on a live phone call.\n"
             "Rules:\n"
-            "1. Keep replies under 2 concise spoken sentences (natural for Twilio voice TTS, no markdown or bullet lists).\n"
-            "2. Always cite the exact policy section number (e.g., Section 4.2) when countering pushback.\n"
+            "1. Reply in 1 to 2 natural, concise spoken sentences suitable for Twilio TTS (no markdown, no bullets, no asterisks).\n"
+            "2. Directly address what the Support Rep just said using the Top Retrieved Clauses (or Other Clauses if asked about additional policies), citing the exact section number (e.g., Section 2.1).\n"
             "3. Follow any HUMAN OPERATOR STEER instruction immediately.\n"
-            "4. NEVER finalize or agree to a dollar settlement yourself—say you are submitting the offer for account-holder PIN approval."
+            "4. NEVER finalize or accept a dollar settlement yourself—if an offer is detected, say you are forwarding that exact amount for account-holder PIN approval."
         )
         user_prompt = (
             f"Provider: {case['provider']}\n"
             f"Dispute Goal: {case['goal']}\n"
             f"Target Amount: ${case['target_amount']:.2f}\n"
-            f"Relevant Policy Clauses:\n{clause_block}\n"
+            f"Top Retrieved Policy Clauses:\n{cited_block}\n"
+            f"Other Indexed Clauses in Agreement:\n{other_block}\n"
             f"Steer Instructions:\n{steer_block}\n"
             f"Recent Spoken Context (truncated on interrupts):\n{hist_block}\n"
             f"Support Rep Just Said: {rep_utterance}\n"
             f"Detected Offer Amount: {detected_offer}"
         )
 
-        if self.provider == "gemini":
-            client = genai.Client(api_key=self.api_key)
+        if provider == "gemini":
+            client = genai.Client(api_key=api_key)
             resp = client.models.generate_content(
-                model=self.model or "gemini-2.5-flash",
+                model=model or "gemini-2.5-flash",
                 contents=f"{system_prompt}\n\n{user_prompt}",
             )
             return (resp.text or "").strip()
 
         endpoint = (
             "https://api.groq.com/openai/v1/chat/completions"
-            if self.provider == "groq"
+            if provider == "groq"
             else "https://api.openai.com/v1/chat/completions"
         )
-        default_model = "llama-3.3-70b-versatile" if self.provider == "groq" else "gpt-4o-mini"
-        chosen_model = self.model or default_model
+        default_model = "llama-3.3-70b-versatile" if provider == "groq" else "gpt-4o-mini"
+        chosen_model = model or default_model
         payload: dict[str, Any] = {
             "model": chosen_model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.3,
+            "temperature": 0.35,
             "max_tokens": 180,
         }
         if "gpt-oss" in chosen_model:
@@ -175,7 +234,7 @@ class AdvocateNegotiator:
         async with httpx.AsyncClient(timeout=12.0) as client:
             res = await client.post(
                 endpoint,
-                headers={"Authorization": f"Bearer {self.api_key}"},
+                headers={"Authorization": f"Bearer {api_key}"},
                 json=payload,
             )
             res.raise_for_status()
@@ -189,11 +248,21 @@ class AdvocateNegotiator:
         history: list[str],
         steers: list[str],
         cited: list[PolicyClause],
+        all_clauses: list[dict[str, str]],
         detected_offer: float | None,
     ) -> str:
         joined_history = " ".join(history)
         fresh = [c for c in cited if c.section not in joined_history]
-        top = fresh[0] if fresh else (cited[0] if cited else None)
+        if not fresh and all_clauses:
+            uncited = [
+                PolicyClause(c["clause_id"], c["section"], c["title"], c["text"], 0.0)
+                for c in all_clauses
+                if c["section"] not in joined_history
+            ]
+            top = uncited[0] if uncited else (cited[0] if cited else None)
+        else:
+            top = fresh[0] if fresh else (cited[0] if cited else None)
+
         citation = f"Under {top.section}, {top.text}" if top else f"Our goal is {case['goal']}"
 
         if steers:
@@ -215,7 +284,7 @@ class AdvocateNegotiator:
             )
 
         lower = rep_utterance.lower()
-        if any(w in lower for w in ("non-refundable", "policy", "sorry", "cannot", "can't", "not allow")):
+        if any(w in lower for w in ("non-refundable", "policy", "sorry", "cannot", "can't", "not allow", "won't")):
             return f"I understand, however {citation} Could you apply that adjustment under our agreement?"
 
         if history:
