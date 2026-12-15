@@ -33,10 +33,11 @@ def _now_iso() -> str:
 
 
 class ConnectionHub:
-    """Broadcasts live case events over WebSocket to React Negotiation Desk viewers."""
+    """Broadcasts live case events to UI viewers and tracks active ConversationRelay sockets."""
 
     def __init__(self) -> None:
         self.ui_clients: dict[str, set[WebSocket]] = {}
+        self.relays: dict[str, tuple[WebSocket, SpokenPrefixTracker]] = {}
 
     async def connect_ui(self, case_id: str, ws: WebSocket) -> None:
         await ws.accept()
@@ -232,27 +233,11 @@ async def dispatch_call(case_id: str, to_number: str = "") -> dict[str, Any]:
     return res
 
 
-@app.post("/api/cases/{case_id}/steer")
-async def send_steer(case_id: str, req: SteerRequest) -> dict[str, Any]:
+async def _execute_approval(case_id: str, recipient_phone: str = "") -> dict[str, Any]:
+    """Shared settlement approval helper used by both UI PIN submit and live DTMF keypad."""
     case = db.get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    sanitized, _ = redact_pii(req.instruction)
-    queue = db.enqueue_steer(case_id, sanitized)
-    ev = db.append_event(case_id, "operator", "steer", f"Queued steer: {sanitized}", _now_iso())
-    await hub.broadcast(case_id, {"type": "event", "event": ev, "steer_queue": queue})
-    return {"ok": True, "steer_queue": queue}
-
-
-@app.post("/api/cases/{case_id}/approve")
-async def approve_settlement(case_id: str, req: ApprovalRequest) -> dict[str, Any]:
-    case = db.get_case(case_id)
-    if not case:
-        raise HTTPException(status_code=404, detail="Case not found")
-
-    expected_pin = os.getenv("SETTLEMENT_PIN", "4829")
-    if req.pin != expected_pin:
-        raise HTTPException(status_code=403, detail="Invalid 4-digit settlement authorization PIN")
 
     amount = case.get("proposed_amount") or case["target_amount"]
     summary = case.get("proposed_summary") or f"Approved ${amount:.2f} settlement for {case['provider']}"
@@ -260,7 +245,7 @@ async def approve_settlement(case_id: str, req: ApprovalRequest) -> dict[str, An
 
     twilio_svc = TwilioService()
     sms_body = f"AdvocateCall Receipt [{case_id}]: {summary}. Ref: AC-{uuid.uuid4().hex[:6].upper()}."
-    sms = twilio_svc.send_sms(req.recipient_phone or case.get("caller_phone", ""), sms_body)
+    sms = twilio_svc.send_sms(recipient_phone or case.get("caller_phone", ""), sms_body)
     receipt = db.add_sms_receipt(case_id, sms, _now_iso())
     ev = db.append_event(
         case_id,
@@ -279,6 +264,74 @@ async def approve_settlement(case_id: str, req: ApprovalRequest) -> dict[str, An
             "event": ev,
         },
     )
+
+    relay_entry = hub.relays.get(case_id)
+    if relay_entry:
+        relay_ws, tracker = relay_entry
+        spoken_confirm = (
+            f"Account holder PIN verified. The ${amount:.2f} settlement is now approved and a confirmation receipt has been logged. "
+            "Thank you for resolving this today."
+        )
+        tracker.start_utterance(spoken_confirm)
+        ai_ev = db.append_event(case_id, "agent", "speech", spoken_confirm, _now_iso())
+        await hub.broadcast(case_id, {"type": "event", "event": ai_ev})
+        try:
+            await send_relay_text(relay_ws, spoken_confirm, last=True)
+        except Exception:
+            pass
+
+    return receipt
+
+
+@app.post("/api/cases/{case_id}/steer")
+async def send_steer(case_id: str, req: SteerRequest) -> dict[str, Any]:
+    case = db.get_case(case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+    sanitized, _ = redact_pii(req.instruction)
+    queue = db.enqueue_steer(case_id, sanitized)
+    ev = db.append_event(case_id, "operator", "steer", f"Queued steer: {sanitized}", _now_iso())
+    await hub.broadcast(case_id, {"type": "event", "event": ev, "steer_queue": queue})
+
+    # If a live call is currently connected, deliver the steer immediately instead of waiting for next rep turn
+    relay_entry = hub.relays.get(case_id)
+    if relay_entry:
+        relay_ws, tracker = relay_entry
+        steers = db.pop_all_steers(case_id)
+        if steers:
+            if tracker.is_speaking:
+                tracker.finish_utterance()
+            result = await negotiator.generate_turn(
+                case,
+                "(Operator sent a live instruction while the line is open — speak it cleanly to the representative now.)",
+                tracker.history_prefixes,
+                steers,
+            )
+            tracker.start_utterance(result.reply_text)
+            ai_ev = db.append_event(
+                case_id,
+                "agent",
+                "speech",
+                result.reply_text,
+                _now_iso(),
+                cited_sections=[c.section for c in result.cited_clauses],
+            )
+            await hub.broadcast(case_id, {"type": "event", "event": ai_ev})
+            try:
+                await send_relay_text(relay_ws, result.reply_text, last=True)
+            except Exception:
+                pass
+            return {"ok": True, "steer_queue": [], "dispatched_live": True}
+
+    return {"ok": True, "steer_queue": queue, "dispatched_live": False}
+
+
+@app.post("/api/cases/{case_id}/approve")
+async def approve_settlement(case_id: str, req: ApprovalRequest) -> dict[str, Any]:
+    expected_pin = os.getenv("SETTLEMENT_PIN", "4829")
+    if req.pin != expected_pin:
+        raise HTTPException(status_code=403, detail="Invalid 4-digit settlement authorization PIN")
+    receipt = await _execute_approval(case_id, req.recipient_phone)
     return {"ok": True, "receipt": receipt}
 
 
@@ -428,6 +481,8 @@ async def conversation_relay_ws(websocket: WebSocket, case_id: str) -> None:
     """Handles both live Twilio ConversationRelay WebSocket sessions and local browser simulations."""
     await websocket.accept()
     tracker = SpokenPrefixTracker()
+    hub.relays[case_id] = (websocket, tracker)
+    dtmf_buffer: list[str] = []
 
     try:
         while True:
@@ -457,10 +512,29 @@ async def conversation_relay_ws(websocket: WebSocket, case_id: str) -> None:
                 await hub.broadcast(case_id, {"type": "event", "event": ev})
 
             elif ev_type == "dtmf":
-                digit = msg.get("digit", "")
+                digit = str(msg.get("digit", ""))
                 ev = db.append_event(case_id, "rep", "dtmf", f"Keypad DTMF received: [{digit}]", _now_iso())
                 await hub.broadcast(case_id, {"type": "event", "event": ev})
-                if digit == "0":
+
+                if digit == "*":
+                    dtmf_buffer.clear()
+                    continue
+
+                if digit.isdigit():
+                    dtmf_buffer.append(digit)
+                    if len(dtmf_buffer) > 8:
+                        dtmf_buffer = dtmf_buffer[-8:]
+
+                expected_pin = os.getenv("SETTLEMENT_PIN", "4829")
+                recent_digits = "".join(dtmf_buffer[-len(expected_pin):])
+                if expected_pin and recent_digits == expected_pin:
+                    dtmf_buffer.clear()
+                    if case.get("settlement_status") == "approved":
+                        msg_done = "Settlement has already been approved by PIN."
+                        await send_relay_text(websocket, msg_done, last=True)
+                    else:
+                        await _execute_approval(case_id)
+                elif digit == "0" and not dtmf_buffer[:-1]:
                     reply = "Transferring this session to the account holder now."
                     await send_relay_text(websocket, reply, last=True)
 
@@ -563,6 +637,9 @@ async def conversation_relay_ws(websocket: WebSocket, case_id: str) -> None:
 
     except WebSocketDisconnect:
         pass
+    finally:
+        if hub.relays.get(case_id, (None, None))[0] is websocket:
+            hub.relays.pop(case_id, None)
 
 
 # Serve compiled React frontend when built (used in Docker / Render / single-port cloud deploys)

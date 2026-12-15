@@ -275,19 +275,21 @@ class AdvocateNegotiator:
             "Return ONLY a valid JSON object with these exact keys:\n"
             '  "reply": string (1 to 2 concise spoken sentences for Twilio TTS; no markdown, bullets, or asterisks),\n'
             '  "cited_sections": array of section strings (e.g. ["§2.1"]) ONLY for clauses you actually used in this reply, or [] for casual/non-policy turns,\n'
-            '  "offer_proposed": boolean (true ONLY if the Support Rep genuinely offered/agreed to a concrete dollar credit/refund/waiver; false if they refused or said non-refundable),\n'
+            '  "offer_proposed": boolean (true ONLY if the Support Rep genuinely offered/agreed to a concrete dollar credit/refund/waiver; false if they refused or if Current Settlement Status is already "approved"),\n'
             '  "offer_amount": number or null (the concrete dollar amount offered if offer_proposed is true, else null).\n\n'
             "Conversation rules:\n"
             "1. Stay strictly in the CUSTOMER's advocate role—NEVER speak as the company.\n"
-            "2. Answer casual/general remarks naturally without forcing policy citations. Do NOT repeat section numbers across turns unless directly relevant or asked.\n"
+            "2. Answer casual/general questions directly and immediately in this reply (never say 'I will answer shortly'). Do NOT force or repeat policy citations unless relevant or asked.\n"
             "3. If asked who you are, identify yourself as AdvocateCall calling on behalf of the account holder; never invent fake personal names or account numbers.\n"
-            "4. Follow any HUMAN OPERATOR STEER instruction immediately.\n"
-            "5. If offer_proposed is true, state that you are forwarding that offer for account-holder PIN approval; never finalize a settlement yourself."
+            "4. If HUMAN OPERATOR STEER is present, speak and follow that instruction immediately and prominently in this reply.\n"
+            "5. If Current Settlement Status is already 'approved', DO NOT ask for PIN approval again—confirm the settlement is finalized and wrap up politely.\n"
+            "6. Otherwise, if offer_proposed is true, state that you are forwarding that offer for account-holder PIN approval; never finalize a settlement yourself."
         )
         user_prompt = (
             f"Provider: {case['provider']}\n"
             f"Dispute Goal: {case['goal']}\n"
             f"Target Amount: ${case['target_amount']:.2f}\n"
+            f"Current Settlement Status: {case.get('settlement_status', 'none')} (Proposed/Approved Amount: {case.get('proposed_amount')})\n"
             f"Top RAG Matches for This Turn:\n{cited_block}\n"
             f"Full Agreement Clauses:\n{other_block}\n"
             f"Steer Instructions:\n{steer_block}\n"
@@ -389,6 +391,9 @@ class AdvocateNegotiator:
                 f"Thank you for checking. Per the account holder's instruction, {latest_steer}. "
                 f"Also note {citation}"
             )
+
+        if case.get("settlement_status") == "approved":
+            return "The settlement has already been verified by PIN and logged. Thank you for helping resolve this today."
 
         if detected_offer is not None:
             if detected_offer >= case["target_amount"]:

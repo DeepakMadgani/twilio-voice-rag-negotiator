@@ -189,6 +189,25 @@ def test_case_lifecycle_rag_probe_and_pin_guard(isolated_db: Path) -> None:
         assert good_pin.json()["receipt"]["status"] == "delivered-simulated"
 
 
+def test_dtmf_pin_sequence_approves_settlement_over_relay_ws(isolated_db: Path) -> None:
+    with TestClient(app) as client:
+        created = client.post("/api/cases", json={"preset_id": "preset-isp-late-fee"})
+        case_id = created.json()["case_id"]
+
+        with client.websocket_connect(f"/ws/relay/{case_id}") as ws:
+            ws.send_text('{"type": "setup", "callSid": "CA-DTMF-TEST"}')
+            for d in ("4", "8", "2", "9"):
+                ws.send_text(f'{{"type": "dtmf", "digit": "{d}"}}')
+            reply = ws.receive_json()
+            assert reply["type"] == "text"
+            assert "PIN verified" in reply["token"]
+
+        updated = client.get(f"/api/cases/{case_id}").json()
+        assert updated["settlement_status"] == "approved"
+        assert updated["status"] == "settled"
+        assert len(updated["sms_receipts"]) == 1
+
+
 def test_twilio_signature_respects_forwarded_https_proto(
     isolated_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
