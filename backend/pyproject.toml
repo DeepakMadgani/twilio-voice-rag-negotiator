@@ -1,0 +1,28 @@
+[project]
+name = "advocatecall-backend"
+version = "0.1.0"
+description = "AdvocateCall - Voice-First Dispute & Negotiation AI Agent (Twilio Voice AI Hackathon Track 1)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "python-dotenv>=1.0.1",
+    "python-multipart>=0.0.12",
+    "twilio>=9.3.0",
+    "httpx>=0.27.2",
+    "rank-bm25>=0.2.2",
+    "pypdf>=5.1.0",
+    "google-genai>=0.5.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

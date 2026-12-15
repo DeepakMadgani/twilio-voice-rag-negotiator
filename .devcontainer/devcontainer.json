@@ -1,0 +1,20 @@
+{
+  "name": "AdvocateCall (Twilio Voice AI)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "20"
+    }
+  },
+  "forwardPorts": [8000, 5173],
+  "portsAttributes": {
+    "8000": {
+      "label": "FastAPI + ConversationRelay",
+      "visibility": "public"
+    },
+    "5173": {
+      "label": "Vite React UI"
+    }
+  },
+  "postCreateCommand": "pip install uv && cd backend && uv sync --all-groups && cd ../frontend && npm install"
+}
