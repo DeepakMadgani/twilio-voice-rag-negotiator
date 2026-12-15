@@ -59,6 +59,8 @@ def test_pii_redaction_masks_card_and_otp() -> None:
 def test_settlement_offer_detection() -> None:
     assert detect_settlement_offer("I can offer a $25 courtesy credit instead.") == 25.0
     assert detect_settlement_offer("What if I offer a onetime 25 dollars contest fee credit instead?") == 25.0
+    assert detect_settlement_offer("Sorry. The $45 late fee is not refundable.") is None
+    assert detect_settlement_offer("We cannot waive the $45 late fee.") is None
     assert detect_settlement_offer("Sorry, we cannot do anything.") is None
 
 
@@ -116,6 +118,31 @@ def test_all_three_preset_cases_seeded_on_startup(isolated_db: Path) -> None:
         assert res.status_code == 200
         ids = {c["case_id"] for c in res.json()}
         assert {"CASE-001", "CASE-002", "CASE-003"}.issubset(ids)
+
+
+def test_structured_llm_json_parsing_handles_offers_and_citations() -> None:
+    from domain.negotiator import AdvocateNegotiator
+
+    clauses = parse_clauses(PRESET_SCENARIOS[0]["policy_text"])
+    neg = AdvocateNegotiator()
+
+    refusal = neg._parse_llm_decision(
+        '{"reply": "Under Section 2.1, late fees can be waived once a year.", "cited_sections": ["§2.1"], "offer_proposed": false, "offer_amount": null}',
+        clauses,
+        [],
+    )
+    assert refusal is not None
+    assert refusal["offer_amount"] is None
+    assert [c.section for c in refusal["cited_clauses"]] == ["§2.1"]
+
+    offer = neg._parse_llm_decision(
+        '```json\n{"reply": "I will send that $55 credit for PIN approval.", "cited_sections": [], "offer_proposed": true, "offer_amount": 55}\n```',
+        clauses,
+        [],
+    )
+    assert offer is not None
+    assert offer["offer_amount"] == 55.0
+    assert offer["cited_clauses"] == []
 
 
 def test_twiml_contains_conversation_relay() -> None:

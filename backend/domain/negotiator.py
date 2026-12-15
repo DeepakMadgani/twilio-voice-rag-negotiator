@@ -1,6 +1,7 @@
 """Negotiation engine with PII redaction, RAG policy citation, steer injection, and settlement detection."""
 
 from dataclasses import dataclass
+import json
 import logging
 import os
 import re
@@ -52,10 +53,18 @@ def redact_pii(text: str) -> tuple[str, bool]:
     return cleaned, changed
 
 
+NEGATED_OFFER_RE = re.compile(
+    r"\b(?:not\s+refundable|non[-\s]?refundable|nonrefundable|no\s+refund|cannot\s+(?:refund|waive|offer|approve|credit)|can't\s+(?:refund|waive|offer|approve|credit)|won't\s+(?:refund|waive|offer|approve|credit)|unable\s+to\s+(?:refund|waive|offer|approve|credit)|will\s+not\s+(?:refund|waive|offer|approve|credit)|does\s+not\s+allow)\b",
+    re.IGNORECASE,
+)
+
+
 def detect_settlement_offer(rep_text: str) -> float | None:
     """Detect if the support representative proposed a concrete dollar credit/refund/waiver."""
+    if NEGATED_OFFER_RE.search(rep_text):
+        return None
     lower = rep_text.lower()
-    offer_keywords = ("offer", "approve", "credit", "refund", "waive", "reimburse", "instead", "adjust")
+    offer_keywords = ("offer", "approve", "credit", "refund", "waive", "reimburse", "instead", "adjust", "give you")
     if any(kw in lower for kw in offer_keywords):
         match = OFFER_AMOUNT_RE.search(rep_text)
         if match:
@@ -91,7 +100,17 @@ class AdvocateNegotiator:
 
         asks_other = any(
             phrase in lower_rep
-            for phrase in ("other policy", "other policies", "another policy", "any other", "what else", "all policies")
+            for phrase in (
+                "other policy",
+                "other policies",
+                "another policy",
+                "any other",
+                "what else",
+                "all policies",
+                "all the sections",
+                "their numbers",
+                "section numbers",
+            )
         )
         if asks_other and all_clauses:
             uncited = [
@@ -127,20 +146,20 @@ class AdvocateNegotiator:
 
         sanitized_rep, pii_redacted = redact_pii(rep_utterance)
         all_clauses = case.get("clauses", [])
-        cited = self._select_clauses(all_clauses, case["goal"], sanitized_rep, history)
-        detected_offer = detect_settlement_offer(sanitized_rep)
+        rag_hits = self._select_clauses(all_clauses, case["goal"], sanitized_rep, history)
         fallback_reason = ""
 
         if provider != "mock" and api_key:
             try:
-                reply = await self._call_llm(
-                    provider, model, api_key, case, sanitized_rep, history, steers, cited, all_clauses, detected_offer
+                raw_out = await self._call_llm(
+                    provider, model, api_key, case, sanitized_rep, history, steers, rag_hits, all_clauses
                 )
-                if reply and verify_rag_grounding(reply, all_clauses):
+                decision = self._parse_llm_decision(raw_out, all_clauses, rag_hits)
+                if decision and verify_rag_grounding(decision["reply"], all_clauses):
                     return TurnResult(
-                        reply_text=reply,
-                        cited_clauses=cited,
-                        detected_offer=detected_offer,
+                        reply_text=decision["reply"],
+                        cited_clauses=decision["cited_clauses"],
+                        detected_offer=decision["offer_amount"],
                         pii_redacted=pii_redacted,
                         llm_used=f"{provider}:{model}",
                     )
@@ -155,15 +174,79 @@ class AdvocateNegotiator:
         elif provider != "mock" and not api_key:
             fallback_reason = "missing_LLM_API_KEY"
 
-        reply = self._local_rag_reply(case, sanitized_rep, history, steers, cited, all_clauses, detected_offer)
+        detected_offer = detect_settlement_offer(sanitized_rep)
+        reply = self._local_rag_reply(case, sanitized_rep, history, steers, rag_hits, all_clauses, detected_offer)
         return TurnResult(
             reply_text=reply,
-            cited_clauses=cited,
+            cited_clauses=rag_hits,
             detected_offer=detected_offer,
             pii_redacted=pii_redacted,
             llm_used="local_rag",
             fallback_reason=fallback_reason,
         )
+
+    def _parse_llm_decision(
+        self,
+        raw_text: str,
+        all_clauses: list[dict[str, str]],
+        rag_hits: list[PolicyClause],
+    ) -> dict[str, Any] | None:
+        text = raw_text.strip()
+        if not text:
+            return None
+
+        # Strip optional markdown code fences if a provider ignores json_object formatting
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+
+        clause_by_num = {c["section"].lstrip("§").strip(): c for c in all_clauses}
+        try:
+            data = json.loads(text)
+            reply = str(data.get("reply") or "").strip()
+            if not reply:
+                return None
+
+            raw_secs = data.get("cited_sections") or []
+            cited_clauses: list[PolicyClause] = []
+            seen: set[str] = set()
+            for sec in raw_secs:
+                num = str(sec).lstrip("§").replace("Section", "").replace("section", "").strip()
+                if num in clause_by_num and num not in seen:
+                    seen.add(num)
+                    c = clause_by_num[num]
+                    cited_clauses.append(
+                        PolicyClause(
+                            clause_id=c["clause_id"],
+                            section=c["section"],
+                            title=c["title"],
+                            text=c["text"],
+                            score=1.0,
+                        )
+                    )
+
+            offer_proposed = bool(data.get("offer_proposed"))
+            raw_amt = data.get("offer_amount")
+            offer_amount: float | None = None
+            if offer_proposed and raw_amt is not None:
+                try:
+                    parsed_amt = float(raw_amt)
+                    if parsed_amt > 0:
+                        offer_amount = parsed_amt
+                except (TypeError, ValueError):
+                    offer_amount = None
+
+            return {
+                "reply": reply,
+                "cited_clauses": cited_clauses,
+                "offer_amount": offer_amount,
+            }
+        except json.JSONDecodeError:
+            # Graceful plain-text handling if a custom model returns raw text
+            return {
+                "reply": text,
+                "cited_clauses": rag_hits,
+                "offer_amount": None,
+            }
 
     async def _call_llm(
         self,
@@ -176,9 +259,8 @@ class AdvocateNegotiator:
         steers: list[str],
         cited: list[PolicyClause],
         all_clauses: list[dict[str, str]],
-        detected_offer: float | None,
     ) -> str:
-        cited_block = "\n".join(f"- {c.section} ({c.title}): {c.text}" for c in cited) or "No specific clause retrieved."
+        cited_block = "\n".join(f"- {c.section} ({c.title}): {c.text}" for c in cited) or "None"
         cited_ids = {c.section for c in cited}
         other_block = "\n".join(
             f"- {c['section']} ({c['title']}): {c['text']}"
@@ -189,25 +271,28 @@ class AdvocateNegotiator:
         hist_block = "\n".join(history[-6:])
 
         system_prompt = (
-            "You are AdvocateCall, a calm, smart, polite human-sounding consumer advocate speaking on a live phone call on behalf of the account holder.\n"
-            "Rules:\n"
-            "1. Speak naturally in 1 to 2 concise sentences suitable for Twilio TTS (no markdown, no bullets, no asterisks).\n"
-            "2. If the Support Rep makes casual remarks, asks general questions, or asks who you are, answer naturally using your own conversational knowledge—do NOT force a policy section citation unless they discuss billing, fees, outages, cancellations, or policy rules.\n"
-            "3. When they raise a policy or billing point, cite the exact section number from Top Retrieved Clauses (or Other Clauses if asked about additional policies).\n"
-            "4. If asked who you are, identify yourself as AdvocateCall calling on behalf of the account holder; never invent fake personal names or account numbers.\n"
-            "5. Follow any HUMAN OPERATOR STEER instruction immediately.\n"
-            "6. NEVER finalize or accept a dollar settlement yourself—if an offer is detected, say you are forwarding that exact amount for account-holder PIN approval."
+            "You are AdvocateCall, a calm, smart, polite human-sounding consumer advocate speaking on a live phone call on behalf of the CUSTOMER.\n"
+            "Return ONLY a valid JSON object with these exact keys:\n"
+            '  "reply": string (1 to 2 concise spoken sentences for Twilio TTS; no markdown, bullets, or asterisks),\n'
+            '  "cited_sections": array of section strings (e.g. ["§2.1"]) ONLY for clauses you actually used in this reply, or [] for casual/non-policy turns,\n'
+            '  "offer_proposed": boolean (true ONLY if the Support Rep genuinely offered/agreed to a concrete dollar credit/refund/waiver; false if they refused or said non-refundable),\n'
+            '  "offer_amount": number or null (the concrete dollar amount offered if offer_proposed is true, else null).\n\n'
+            "Conversation rules:\n"
+            "1. Stay strictly in the CUSTOMER's advocate role—NEVER speak as the company.\n"
+            "2. Answer casual/general remarks naturally without forcing policy citations. Do NOT repeat section numbers across turns unless directly relevant or asked.\n"
+            "3. If asked who you are, identify yourself as AdvocateCall calling on behalf of the account holder; never invent fake personal names or account numbers.\n"
+            "4. Follow any HUMAN OPERATOR STEER instruction immediately.\n"
+            "5. If offer_proposed is true, state that you are forwarding that offer for account-holder PIN approval; never finalize a settlement yourself."
         )
         user_prompt = (
             f"Provider: {case['provider']}\n"
             f"Dispute Goal: {case['goal']}\n"
             f"Target Amount: ${case['target_amount']:.2f}\n"
-            f"Top Retrieved Policy Clauses:\n{cited_block}\n"
-            f"Other Indexed Clauses in Agreement:\n{other_block}\n"
+            f"Top RAG Matches for This Turn:\n{cited_block}\n"
+            f"Full Agreement Clauses:\n{other_block}\n"
             f"Steer Instructions:\n{steer_block}\n"
             f"Recent Spoken Context (truncated on interrupts):\n{hist_block}\n"
-            f"Support Rep Just Said: {rep_utterance}\n"
-            f"Detected Offer Amount: {detected_offer}"
+            f"Support Rep Just Said: {rep_utterance}"
         )
 
         if provider == "gemini":
@@ -251,12 +336,13 @@ class AdvocateNegotiator:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
+                    "response_format": {"type": "json_object"},
                     "temperature": 0.35,
-                    "max_tokens": 180,
+                    "max_tokens": 240,
                 }
                 if "gpt-oss" in cand:
                     payload["reasoning_effort"] = "low"
-                    payload["max_tokens"] = 320
+                    payload["max_tokens"] = 360
 
                 res = await client.post(
                     endpoint,
